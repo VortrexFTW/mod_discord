@@ -245,6 +245,21 @@ static dpp::command_completion_event_t MakeCompletion(IFunctionPtr pCallback, Re
 	};
 }
 
+// Sets a single voice flag ("mute" or "deaf") on a guild member. D++'s
+// guild_edit_member() always sends mute and deaf together, so editing one
+// through it resets the other - this PATCHes only the requested field.
+static void EditMemberVoiceFlag(dpp::snowflake GuildId, dpp::snowflake UserId, const char* pszField, bool bValue, dpp::command_completion_event_t Callback)
+{
+	dpp::json Body;
+	Body[pszField] = bValue;
+
+	dpp::cluster* pBot = g_pBot.get();
+	pBot->post_rest(API_PATH "/guilds", GuildId.str(), "members/" + UserId.str(), dpp::m_patch, Body.dump(), [pBot, GuildId, UserId, Callback](dpp::json& j, const dpp::http_request_completion_t& http) {
+		if (Callback)
+			Callback(dpp::confirmation_callback_t(pBot, dpp::guild_member().fill_from_json(&j, GuildId, UserId), http));
+	});
+}
+
 // -------------------------------------------------------------------------
 // Script events (discord -> script). Always dispatched from poll().
 // -------------------------------------------------------------------------
@@ -1946,13 +1961,8 @@ void ModuleRegister()
 		bool bMute;
 		State.CheckBoolean(1, bMute);
 
-		dpp::guild_member Gm;
-		Gm.guild_id = pThis->m_Guild.id;
-		Gm.user_id = UserId;
-		Gm.set_mute(bMute);
-
 		IFunctionPtr pCallback = OptionalCallback(State, pState, argc, 2);
-		g_pBot->guild_edit_member(Gm, MakeCompletion(pCallback));
+		EditMemberVoiceFlag(pThis->m_Guild.id, UserId, "mute", bMute, MakeCompletion(pCallback));
 
 		return true;
 
@@ -1971,13 +1981,8 @@ void ModuleRegister()
 		bool bDeaf;
 		State.CheckBoolean(1, bDeaf);
 
-		dpp::guild_member Gm;
-		Gm.guild_id = pThis->m_Guild.id;
-		Gm.user_id = UserId;
-		Gm.set_deaf(bDeaf);
-
 		IFunctionPtr pCallback = OptionalCallback(State, pState, argc, 2);
-		g_pBot->guild_edit_member(Gm, MakeCompletion(pCallback));
+		EditMemberVoiceFlag(pThis->m_Guild.id, UserId, "deaf", bDeaf, MakeCompletion(pCallback));
 
 		return true;
 
@@ -2407,13 +2412,8 @@ void ModuleRegister()
 		bool bMute;
 		State.CheckBoolean(0, bMute);
 
-		dpp::guild_member Gm;
-		Gm.guild_id = pThis->m_Member.guild_id;
-		Gm.user_id = pThis->m_Member.user_id;
-		Gm.set_mute(bMute);
-
 		IFunctionPtr pCallback = OptionalCallback(State, pState, argc, 1);
-		g_pBot->guild_edit_member(Gm, MakeCompletion(pCallback));
+		EditMemberVoiceFlag(pThis->m_Member.guild_id, pThis->m_Member.user_id, "mute", bMute, MakeCompletion(pCallback));
 		return true;
 		SDK_ENDTRY;
 	});
@@ -2428,13 +2428,8 @@ void ModuleRegister()
 		bool bDeaf;
 		State.CheckBoolean(0, bDeaf);
 
-		dpp::guild_member Gm;
-		Gm.guild_id = pThis->m_Member.guild_id;
-		Gm.user_id = pThis->m_Member.user_id;
-		Gm.set_deaf(bDeaf);
-
 		IFunctionPtr pCallback = OptionalCallback(State, pState, argc, 1);
-		g_pBot->guild_edit_member(Gm, MakeCompletion(pCallback));
+		EditMemberVoiceFlag(pThis->m_Member.guild_id, pThis->m_Member.user_id, "deaf", bDeaf, MakeCompletion(pCallback));
 		return true;
 		SDK_ENDTRY;
 	});
