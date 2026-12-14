@@ -1,0 +1,7 @@
+# Linux build image: Ubuntu 22.04 (glibc 2.35) so the modules load on older servers too.
+FROM ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+		build-essential g++-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+		cmake ninja-build perl make git ca-certificates file \
+	&& rm -rf /var/lib/apt/lists/*

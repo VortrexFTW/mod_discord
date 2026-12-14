@@ -1,1 +1,4 @@
 CMake.tmp/*
+cross/.cache/
+cross/.build/
+dist/

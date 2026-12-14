@@ -1,0 +1,13 @@
+--- a/Projects/dpp/src/dpp/socket.cpp	2026-12-14 13:22:30.101335006 -0600
++++ b/Projects/dpp/src/dpp/socket.cpp	2026-12-14 13:22:30.114078988 -0600
+@@ -74,7 +74,10 @@
+ 
+ template bool raii_socket::set_option<int>(int, int, int);
+ template bool raii_socket::set_option<bool>(int, int, bool);
++#ifndef _WIN32
++/* socklen_t is int on Windows, which is already instantiated above */
+ template bool raii_socket::set_option<socklen_t>(int, int, socklen_t);
++#endif
+ 
+ bool raii_socket::listen() {
+ 	return ::listen(fd, SOMAXCONN) >= 0;
