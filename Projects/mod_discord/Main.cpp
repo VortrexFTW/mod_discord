@@ -9,6 +9,7 @@
 #include <mutex>
 #include <functional>
 #include <memory>
+#include <algorithm>
 
 #include <SDKHelper.h>
 
@@ -81,6 +82,74 @@ static dpp::snowflake CheckSnowflake(SDK::State& State, size_t Index)
 {
 	const char* psz = State.CheckString(Index);
 	return dpp::snowflake((uint64_t)strtoull(psz, nullptr, 10));
+}
+
+// Converts parsed JSON into an engine value (dictionary/array/string/...).
+static SDK::Argument JsonToArgument(const dpp::json& j)
+{
+	if (j.is_object())
+	{
+		SDK::DictionaryValue Dict;
+		for (auto it = j.begin(); it != j.end(); ++it)
+		{
+			SDK::Argument Value = JsonToArgument(it.value());
+			Dict.Set(it.key().c_str(), Value.m_pArgument);
+		}
+		return Dict;
+	}
+	if (j.is_array())
+	{
+		SDK::ArrayValue Array;
+		for (const auto& Item : j)
+		{
+			SDK::Argument Value = JsonToArgument(Item);
+			Array.Insert(Value);
+		}
+		return Array;
+	}
+	if (j.is_string())
+	{
+		const std::string& Str = j.get_ref<const std::string&>();
+		return SDK::StringValue(Str.c_str(), Str.size());
+	}
+	if (j.is_boolean())
+		return SDK::BooleanValue(j.get<bool>());
+	if (j.is_number_integer())
+		return SDK::NumberValue(j.get<int64_t>());
+	if (j.is_number())
+		return SDK::NumberValue(j.get<double>());
+	return SDK::NullValue();
+}
+
+// The engine doesn't convert objects passed to methods of module classes
+// (interaction.reply({...}), guild.bulkRegisterCommands([{...}]) and so on):
+// they arrive as raw "jsvalue"s that are neither dictionaries nor readable.
+// Scripts pass JSON.stringify(value) instead, and this turns that string back
+// into a real dictionary/array. Any other argument is returned unchanged.
+//
+// bObjectOnly: only convert a string holding a JSON object. Used where a plain
+// string is also valid (message content), so ordinary text - even text that
+// is valid JSON, like "123" - is never mistaken for a message object.
+static IArgumentPtr ResolveJsonArgument(IArgumentPtr Arg, bool bObjectOnly)
+{
+	if (Arg.IsNull() || !Arg->IsString())
+		return Arg;
+
+	const char* psz = nullptr;
+	size_t Len = 0;
+	if (Galactic3D::Failed(Arg->ToString(&psz, &Len)) || psz == nullptr)
+		return Arg;
+
+	std::string Str(psz, Len);
+	size_t First = Str.find_first_not_of(" \t\r\n");
+	if (First == std::string::npos || (Str[First] != '{' && (bObjectOnly || Str[First] != '[')))
+		return Arg;
+
+	dpp::json j = dpp::json::parse(Str, nullptr, false);
+	if (j.is_discarded() || (bObjectOnly && !j.is_object()))
+		return Arg;
+
+	return JsonToArgument(j).m_pArgument;
 }
 
 static bool TryGetDictValue(IDictionaryPtr pDict, const char* pszKey, IArgumentPtr& OutValue)
@@ -164,36 +233,50 @@ static bool TryGetDouble(IDictionaryPtr pDict, const char* pszKey, double& OutVa
 	return true;
 }
 
-// An optional trailing script callback function - the last argument to most
-// discord.* calls. Returns a null Strong<IFunction> when the argument was not
-// supplied (or was explicitly null/undefined, or wasn't a function).
+// Callback set by module.discord.setNextCallback(), consumed by the next
+// discord.* method call that accepts a callback.
 //
-// Deliberately fetches the argument exactly once, via State.CheckFunction()
-// alone. Two things were tried and broke: (1) pre-checking null with
-// State.GetArgument(Index) and then separately calling
-// State.CheckFunction(Index) on the same slot corrupts the engine's internal
-// argument state, so the second fetch fails with "Expected Function for
-// argument N" even though a valid function was passed; (2) reusing the
-// IArgument from that GetArgument() call and querying IsFunction()/
-// GetInterface(ID_Function) on it directly also fails - GetArgument()'s
-// IArgument apparently isn't resolved into its concrete Function type the
-// way CheckFunction()'s own internal lookup resolves it. CheckFunction() by
-// itself, as the only touch of this argument index, is the one access
-// pattern that reliably works - so any failure from it (missing, null, or
-// wrong type) is treated uniformly as "no callback provided".
+// Why: the engine doesn't convert function arguments passed to methods of
+// module classes (connection.getGuild(), guild.bulkRegisterCommands(),
+// interaction.deferReply() and so on). There, the argument arrives as a raw
+// "jsvalue": CheckFunction() fails at every index, IsFunction() is false and
+// ToFunction() crashes the server. Free functions (module.discord.*) do get
+// converted functions, so scripts hand the callback over through a free
+// function right before the method call:
+//
+//     module.discord.setNextCallback(callback);
+//     guild.bulkRegisterCommands(definitions);
+//     module.discord.clearNextCallback();
+static IFunctionPtr g_NextCallback;
+
+// An optional trailing script callback function - the last argument to most
+// discord.* calls. Uses the argument at Index if the engine resolves it as a
+// function (free functions, or a future engine with the method bug fixed),
+// otherwise takes the pending callback from setNextCallback(). Returns a null
+// Strong<IFunction> when neither is available.
+//
+// Only CheckFunction() may touch the argument. GetArgument() on the same slot
+// either breaks a later CheckFunction() or, in a method, crashes in
+// ToFunction(), so never inspect it any other way.
 static IFunctionPtr OptionalCallback(SDK::State& State, Galactic3D::Interfaces::INativeState* pState, int32_t argc, size_t Index)
 {
-	if ((int32_t)Index >= argc)
-		return IFunctionPtr();
+	IFunctionPtr pPending = g_NextCallback;
+	g_NextCallback = IFunctionPtr();
 
-	try
+	if ((int32_t)Index < argc)
 	{
-		return State.CheckFunction(Index);
+		Galactic3D::Strong<Galactic3D::Interfaces::IFunction> pFunction;
+		if (pState->CheckFunction(Index, &pFunction) && !pFunction.IsNull())
+			return pFunction;
+
+		if (pPending.IsNull())
+		{
+			std::string Message = "discord: argument " + std::to_string(Index) + " isn't usable as a callback (methods can't receive functions), use module.discord.setNextCallback() instead";
+			SDK::Log(Galactic3D::Interfaces::LogPriority::Warn, Message.c_str());
+		}
 	}
-	catch (...)
-	{
-		return IFunctionPtr();
-	}
+
+	return pPending;
 }
 
 // -------------------------------------------------------------------------
@@ -215,8 +298,18 @@ static void NoResultBuilder(SDK::ArrayValue&, const dpp::confirmation_callback_t
 static dpp::command_completion_event_t MakeCompletion(IFunctionPtr pCallback, ResultBuilder BuildResult = &NoResultBuilder)
 {
 	return [pCallback, BuildResult](const dpp::confirmation_callback_t& cc) {
+		// A failed request without a script callback would otherwise fail silently
 		if (pCallback.IsNull())
+		{
+			if (cc.is_error())
+			{
+				std::string Message = "discord: REST request failed (HTTP " + std::to_string(cc.http_info.status) + "): " + cc.get_error().message;
+				QueueMainThread([Message]() {
+					SDK::Log(Galactic3D::Interfaces::LogPriority::Warn, Message.c_str());
+				});
+			}
 			return;
+		}
 
 		QueueMainThread([pCallback, cc, BuildResult]() {
 			SDK::ArrayValue Args;
@@ -357,7 +450,7 @@ class CDiscordInteraction
 {
 public:
 	dpp::interaction_create_t m_Event;
-	std::string m_Kind; // "command", "button" or "select"
+	std::string m_Kind; // "command", "autocomplete", "button" or "select"
 	std::string m_CustomId;
 	std::vector<std::string> m_Values;
 
@@ -505,6 +598,36 @@ static SDK::Argument CommandValueToArgument(const dpp::interaction& Command, con
 	}
 
 	return SDK::NullValue();
+}
+
+// Slash command and autocomplete interactions carry the same option tree, but
+// DPP stores them as different variant alternatives and its
+// get_command_interaction() throws for autocomplete. Returns null for
+// component (button/select) interactions.
+static const dpp::command_interaction* GetCommandInteraction(const dpp::interaction& Interaction)
+{
+	if (auto pCommand = std::get_if<dpp::command_interaction>(&Interaction.data))
+		return pCommand;
+	if (auto pAutocomplete = std::get_if<dpp::autocomplete_interaction>(&Interaction.data))
+		return pAutocomplete;
+	return nullptr;
+}
+
+// Finds the option the user is currently typing into during autocomplete,
+// descending through subcommands/subcommand groups.
+static const dpp::command_data_option* FindFocusedOption(const std::vector<dpp::command_data_option>& Options)
+{
+	for (auto& Opt : Options)
+	{
+		if (Opt.focused)
+			return &Opt;
+		if (Opt.type == dpp::co_sub_command || Opt.type == dpp::co_sub_command_group)
+		{
+			if (auto pFound = FindFocusedOption(Opt.options))
+				return pFound;
+		}
+	}
+	return nullptr;
 }
 
 static void FlattenCommandOptions(const dpp::interaction& Command, const std::vector<dpp::command_data_option>& Options, SDK::DictionaryValue& OutDict, std::string* pSubcommand, std::string* pSubcommandGroup)
@@ -724,6 +847,10 @@ static dpp::message BuildMessageFromArgument(SDK::Argument Arg)
 {
 	dpp::message Msg;
 
+	Arg.m_pArgument = ResolveJsonArgument(Arg.m_pArgument, true);
+	if (Arg.m_pArgument.IsNull())
+		return Msg;
+
 	if (Arg.m_pArgument->IsString())
 	{
 		const char* psz = nullptr;
@@ -734,7 +861,10 @@ static dpp::message BuildMessageFromArgument(SDK::Argument Arg)
 	}
 
 	if (!Arg.m_pArgument->IsDictionary())
+	{
+		SDK::Log(Galactic3D::Interfaces::LogPriority::Warn, "discord: message argument isn't a string or readable object, sending an empty message (pass JSON.stringify(message) for objects)");
 		return Msg;
+	}
 
 	IDictionaryPtr pDict;
 	GALACTIC_CALL(Arg.m_pArgument->GetInterface(Galactic3D::Interfaces::ID_Dictionary, (void**)&pDict));
@@ -832,6 +962,12 @@ static dpp::command_option BuildCommandOptionFromDict(IDictionaryPtr pDict)
 	TryGetBool(pDict, "required", bRequired);
 
 	dpp::command_option Opt(ParseOptionType(TypeStr), Name, Description, bRequired);
+
+	// Suggestions are then supplied at runtime via OnDiscordAutocomplete.
+	// Discord rejects an option that has both autocomplete and choices.
+	bool bAutocomplete = false;
+	if (TryGetBool(pDict, "autocomplete", bAutocomplete) && bAutocomplete)
+		Opt.set_auto_complete(true);
 
 	IArrayPtr pChoices;
 	if (TryGetArray(pDict, "choices", pChoices))
@@ -937,11 +1073,45 @@ static dpp::slashcommand BuildSlashCommandFromDict(IDictionaryPtr pDict, dpp::sn
 	return Cmd;
 }
 
+// Reads the slash command definitions for a bulk registration from argument
+// Index: an array of definition objects, or a JSON string of one (see
+// ResolveJsonArgument). Fails instead of skipping anything it can't read - a
+// bulk registration replaces every existing command, so sending a partial or
+// empty list would silently delete the bot's commands.
+static bool ReadSlashCommandDefinitions(SDK::State& State, Galactic3D::Interfaces::INativeState* pState, size_t Index, const char* pszFunction, std::vector<dpp::slashcommand>& OutCommands)
+{
+	IArgumentPtr Arg = ResolveJsonArgument(State.GetArgument(Index).m_pArgument, false);
+	if (Arg.IsNull() || !Arg->IsArray())
+		return pState->SetError("%s: expected an array of command definitions, or a JSON string of one", pszFunction);
+
+	IArrayPtr pArray;
+	GALACTIC_CALL(Arg->GetInterface(Galactic3D::Interfaces::ID_Array, (void**)&pArray));
+
+	size_t Count = pArray->GetCount();
+	for (size_t i = 0; i < Count; i++)
+	{
+		IArgumentPtr CmdArg;
+		GALACTIC_CALL(pArray->GetAt(i, &CmdArg));
+		if (CmdArg.IsNull() || !CmdArg->IsDictionary())
+			return pState->SetError("%s: command definition %d isn't readable as an object (pass JSON.stringify(definitions) instead)", pszFunction, (int)i);
+
+		IDictionaryPtr pCmdDict;
+		GALACTIC_CALL(CmdArg->GetInterface(Galactic3D::Interfaces::ID_Dictionary, (void**)&pCmdDict));
+
+		OutCommands.push_back(BuildSlashCommandFromDict(pCmdDict, g_pBot->me.id));
+	}
+
+	return true;
+}
+
 static IDictionaryPtr CheckDictionary(SDK::State& State, size_t Index)
 {
 	IArgumentPtr Arg = State.GetArgument(Index).m_pArgument;
 	if (Arg.IsNull() || !Arg->IsDictionary())
+	{
+		State.m_pNativeState->SetError("Expected object for argument %d", (int)Index + 1);
 		SDK_PROPAGATE_ERROR;
+	}
 
 	IDictionaryPtr Dict;
 	GALACTIC_CALL(Arg->GetInterface(Galactic3D::Interfaces::ID_Dictionary, (void**)&Dict));
@@ -993,6 +1163,18 @@ static void RegisterBotEventHandlers(dpp::cluster& Bot)
 
 		FireEvent("OnDiscordSlashCommand", [Sliced](SDK::ArrayValue& Args) {
 			SDK::Argument InteractionValue = MakeInteractionValue(Sliced, "command");
+			Args.Insert(InteractionValue);
+		});
+	});
+
+	// Fired repeatedly while a user types into an option registered with
+	// autocomplete: true. Script must answer with interaction.autocomplete()
+	// within 3 seconds.
+	Bot.on_autocomplete([](const dpp::autocomplete_t& event) {
+		dpp::interaction_create_t Sliced = event;
+
+		FireEvent("OnDiscordAutocomplete", [Sliced](SDK::ArrayValue& Args) {
+			SDK::Argument InteractionValue = MakeInteractionValue(Sliced, "autocomplete");
 			Args.Insert(InteractionValue);
 		});
 	});
@@ -1136,6 +1318,33 @@ static void RegisterBotEventHandlers(dpp::cluster& Bot)
 		});
 	});
 
+	// Voice state updates only cover changes, so anyone already in voice when the
+	// bot connects (or a guild becomes available) would otherwise go unseen.
+	// GUILD_CREATE carries the guild's current voice states: report each one as
+	// a join, so scripts see the same events as for a live join.
+	Bot.on_guild_create([](const dpp::guild_create_t& event) {
+		std::string GuildId = event.created.id.str();
+
+		for (const auto& Entry : event.created.voice_members)
+		{
+			const dpp::voicestate& State = Entry.second;
+			if (State.channel_id == 0)
+				continue;
+
+			std::string UserId = State.user_id.str();
+			std::string ChannelId = State.channel_id.str();
+
+			FireEvent("OnDiscordMemberJoinVoice", [UserId, ChannelId, GuildId](SDK::ArrayValue& Args) {
+				SDK::StringValue User(UserId.c_str());
+				Args.Insert(User);
+				SDK::StringValue Chan(ChannelId.c_str());
+				Args.Insert(Chan);
+				SDK::StringValue Guild(GuildId.c_str());
+				Args.Insert(Guild);
+			});
+		}
+	});
+
 	// Member left a voice channel.
 	Bot.on_voice_state_update([](const dpp::voice_state_update_t& event) {
 		if (event.state.channel_id != 0)
@@ -1208,6 +1417,24 @@ void ModuleRegister()
 		SDK_ENDTRY;
 	});
 
+	// setNextCallback(callback) - the callback for the next discord.* method call (see g_NextCallback)
+	SDK::RegisterFunction("setNextCallback", [](Galactic3D::Interfaces::INativeState* pState, int32_t argc, void* pUser) {
+		SDK_TRY;
+
+		SDK::State State(pState);
+		g_NextCallback = State.CheckFunction(0);
+
+		return true;
+
+		SDK_ENDTRY;
+	});
+
+	// clearNextCallback() - drops a pending callback that no method call used
+	SDK::RegisterFunction("clearNextCallback", [](Galactic3D::Interfaces::INativeState* pState, int32_t argc, void* pUser) {
+		g_NextCallback = IFunctionPtr();
+		return true;
+	});
+
 	SDK::RegisterFunction("getTriggerEvent", [](Galactic3D::Interfaces::INativeState* pState, int32_t argc, void* pUser) {
 		SDK_TRY;
 
@@ -1251,7 +1478,8 @@ void ModuleRegister()
 			}
 			catch (std::nullptr_t)
 			{
-				// A script callback already reported its own error via SetError().
+				// A script callback set an error via SetError(). It isn't printed anywhere else, so log it here
+				SDK::Log(Galactic3D::Interfaces::LogPriority::Error, "discord.poll: a script callback/event handler threw an error while being dispatched");
 			}
 			catch (...)
 			{
@@ -1324,6 +1552,20 @@ void ModuleRegister()
 	SDK::Define("DISCORD_INTENT_MESSAGE_CONTENT", (uint32_t)dpp::i_message_content);
 	SDK::Define("DISCORD_INTENT_DEFAULT", (uint32_t)dpp::i_default_intents);
 	SDK::Define("DISCORD_INTENT_ALL", (uint32_t)dpp::i_all_intents);
+
+	// --- presence, for connection.setPresence(text, activityType, status) ---
+
+	SDK::Define("DISCORD_ACTIVITY_PLAYING", (uint32_t)dpp::at_game);
+	SDK::Define("DISCORD_ACTIVITY_STREAMING", (uint32_t)dpp::at_streaming);
+	SDK::Define("DISCORD_ACTIVITY_LISTENING", (uint32_t)dpp::at_listening);
+	SDK::Define("DISCORD_ACTIVITY_WATCHING", (uint32_t)dpp::at_watching);
+	SDK::Define("DISCORD_ACTIVITY_CUSTOM", (uint32_t)dpp::at_custom);
+	SDK::Define("DISCORD_ACTIVITY_COMPETING", (uint32_t)dpp::at_competing);
+
+	SDK::Define("DISCORD_STATUS_ONLINE", (uint32_t)dpp::ps_online);
+	SDK::Define("DISCORD_STATUS_IDLE", (uint32_t)dpp::ps_idle);
+	SDK::Define("DISCORD_STATUS_DND", (uint32_t)dpp::ps_dnd);
+	SDK::Define("DISCORD_STATUS_INVISIBLE", (uint32_t)dpp::ps_invisible);
 
 	// --- DiscordConnection --------------------------------------------------
 
@@ -1591,27 +1833,9 @@ void ModuleRegister()
 		if (g_pBot == nullptr || !g_bReady)
 			return pState->SetError("discord: not connected/ready, call init() and wait for OnDiscordReady first");
 
-		IArgumentPtr Arg = State.GetArgument(0).m_pArgument;
-		if (Arg.IsNull() || !Arg->IsArray())
-			return pState->SetError("bulkRegisterGlobalCommands: expected an array of command definitions");
-
-		IArrayPtr pArray;
-		GALACTIC_CALL(Arg->GetInterface(Galactic3D::Interfaces::ID_Array, (void**)&pArray));
-
 		std::vector<dpp::slashcommand> Commands;
-		size_t Count = pArray->GetCount();
-		for (size_t i = 0; i < Count; i++)
-		{
-			IArgumentPtr CmdArg;
-			GALACTIC_CALL(pArray->GetAt(i, &CmdArg));
-			if (!CmdArg->IsDictionary())
-				continue;
-
-			IDictionaryPtr pCmdDict;
-			GALACTIC_CALL(CmdArg->GetInterface(Galactic3D::Interfaces::ID_Dictionary, (void**)&pCmdDict));
-
-			Commands.push_back(BuildSlashCommandFromDict(pCmdDict, g_pBot->me.id));
-		}
+		if (!ReadSlashCommandDefinitions(State, pState, 0, "bulkRegisterGlobalCommands", Commands))
+			return false;
 
 		IFunctionPtr pCallback = OptionalCallback(State, pState, argc, 1);
 		g_pBot->global_bulk_command_create(Commands, MakeCompletion(pCallback));
@@ -1634,6 +1858,43 @@ void ModuleRegister()
 		IFunctionPtr pCallback = OptionalCallback(State, pState, argc, 1);
 		g_pBot->global_command_delete(CommandId, MakeCompletion(pCallback));
 
+		return true;
+
+		SDK_ENDTRY;
+	});
+
+	// setPresence(text, [activityType = DISCORD_ACTIVITY_PLAYING], [status = DISCORD_STATUS_ONLINE])
+	// Sets the bot's status/activity (e.g. "Playing 10/120 players") on every shard. Returns false
+	// (and does nothing) until the bot is ready, so call it again from OnDiscordReady.
+	g_ConnectionClass.RegisterFunction("setPresence", [](Galactic3D::Interfaces::INativeState* pState, int32_t argc, void* pUser) {
+		SDK_TRY;
+
+		SDK::State State(pState);
+		State.CheckThis<CDiscordConnection, g_ConnectionClass>();
+		if (g_pBot == nullptr)
+			return pState->SetError("discord: not connected, call init() first");
+
+		const char* szText = State.CheckString(0);
+
+		int64_t ActivityType = dpp::at_game;
+		if (argc > 1)
+			State.CheckNumber(1, ActivityType);
+
+		int64_t Status = dpp::ps_online;
+		if (argc > 2)
+			State.CheckNumber(2, Status);
+
+		if (!g_bReady)
+		{
+			SDK::BooleanValue Value(false);
+			State.Return(Value);
+			return true;
+		}
+
+		g_pBot->set_presence(dpp::presence((dpp::presence_status)Status, (dpp::activity_type)ActivityType, szText));
+
+		SDK::BooleanValue Value(true);
+		State.Return(Value);
 		return true;
 
 		SDK_ENDTRY;
@@ -2157,27 +2418,9 @@ void ModuleRegister()
 		if (g_pBot == nullptr || !g_bReady)
 			return pState->SetError("discord: not connected/ready, call init() and wait for OnDiscordReady first");
 
-		IArgumentPtr Arg = State.GetArgument(0).m_pArgument;
-		if (Arg.IsNull() || !Arg->IsArray())
-			return pState->SetError("bulkRegisterCommands: expected an array of command definitions");
-
-		IArrayPtr pArray;
-		GALACTIC_CALL(Arg->GetInterface(Galactic3D::Interfaces::ID_Array, (void**)&pArray));
-
 		std::vector<dpp::slashcommand> Commands;
-		size_t Count = pArray->GetCount();
-		for (size_t i = 0; i < Count; i++)
-		{
-			IArgumentPtr CmdArg;
-			GALACTIC_CALL(pArray->GetAt(i, &CmdArg));
-			if (!CmdArg->IsDictionary())
-				continue;
-
-			IDictionaryPtr pCmdDict;
-			GALACTIC_CALL(CmdArg->GetInterface(Galactic3D::Interfaces::ID_Dictionary, (void**)&pCmdDict));
-
-			Commands.push_back(BuildSlashCommandFromDict(pCmdDict, g_pBot->me.id));
-		}
+		if (!ReadSlashCommandDefinitions(State, pState, 0, "bulkRegisterCommands", Commands))
+			return false;
 
 		IFunctionPtr pCallback = OptionalCallback(State, pState, argc, 1);
 		g_pBot->guild_bulk_command_create(Commands, pThis->m_Guild.id, MakeCompletion(pCallback));
@@ -2810,7 +3053,8 @@ void ModuleRegister()
 		SDK_TRY;
 		SDK::State State(pState);
 		auto pThis = State.CheckThis<CDiscordInteraction, g_InteractionClass>();
-		SDK::StringValue Value(pThis->m_Event.command.get_command_name().c_str());
+		const dpp::command_interaction* pCommand = GetCommandInteraction(pThis->m_Event.command);
+		SDK::StringValue Value(pCommand != nullptr ? pCommand->name.c_str() : "");
 		State.Return(Value);
 		return true;
 		SDK_ENDTRY;
@@ -2908,10 +3152,10 @@ void ModuleRegister()
 		auto pThis = State.CheckThis<CDiscordInteraction, g_InteractionClass>();
 
 		SDK::DictionaryValue Options;
-		if (pThis->m_Kind == "command")
+		if (const dpp::command_interaction* pCommand = GetCommandInteraction(pThis->m_Event.command))
 		{
 			std::string Sub, SubGroup;
-			FlattenCommandOptions(pThis->m_Event.command, pThis->m_Event.command.get_command_interaction().options, Options, &Sub, &SubGroup);
+			FlattenCommandOptions(pThis->m_Event.command, pCommand->options, Options, &Sub, &SubGroup);
 		}
 
 		State.Return(Options);
@@ -2925,14 +3169,48 @@ void ModuleRegister()
 		auto pThis = State.CheckThis<CDiscordInteraction, g_InteractionClass>();
 
 		std::string Sub, SubGroup;
-		if (pThis->m_Kind == "command")
+		if (const dpp::command_interaction* pCommand = GetCommandInteraction(pThis->m_Event.command))
 		{
 			SDK::DictionaryValue Scratch;
-			FlattenCommandOptions(pThis->m_Event.command, pThis->m_Event.command.get_command_interaction().options, Scratch, &Sub, &SubGroup);
+			FlattenCommandOptions(pThis->m_Event.command, pCommand->options, Scratch, &Sub, &SubGroup);
 		}
 
 		SDK::StringValue Value(Sub.c_str());
 		State.Return(Value);
+		return true;
+		SDK_ENDTRY;
+	});
+
+	// { name, value } of the option being typed into, for "autocomplete"
+	// interactions - null otherwise. value is always the raw text typed so far.
+	g_InteractionClass.AddProperty("focusedOption", [](Galactic3D::Interfaces::INativeState* pState, int32_t argc, void* pUser) {
+		SDK_TRY;
+		SDK::State State(pState);
+		auto pThis = State.CheckThis<CDiscordInteraction, g_InteractionClass>();
+
+		const dpp::command_interaction* pCommand = GetCommandInteraction(pThis->m_Event.command);
+		const dpp::command_data_option* pFocused = (pCommand != nullptr) ? FindFocusedOption(pCommand->options) : nullptr;
+		if (pFocused == nullptr)
+		{
+			SDK::NullValue Value;
+			State.Return(Value);
+			return true;
+		}
+
+		std::string Text;
+		if (std::holds_alternative<std::string>(pFocused->value))
+			Text = std::get<std::string>(pFocused->value);
+		else if (std::holds_alternative<int64_t>(pFocused->value))
+			Text = std::to_string(std::get<int64_t>(pFocused->value));
+		else if (std::holds_alternative<double>(pFocused->value))
+			Text = std::to_string(std::get<double>(pFocused->value));
+
+		SDK::DictionaryValue Focused;
+		SDK::StringValue Name(pFocused->name.c_str());
+		Focused.Set("name", Name);
+		SDK::StringValue Value(Text.c_str());
+		Focused.Set("value", Value);
+		State.Return(Focused);
 		return true;
 		SDK_ENDTRY;
 	});
@@ -3023,6 +3301,63 @@ void ModuleRegister()
 		SDK_ENDTRY;
 	});
 
+	// Answers an "autocomplete" interaction with up to 25 suggestions:
+	// autocomplete([{ name: "Shown text", value: "submitted value" }, ...], callback?)
+	// Values are always sent as strings, so only use this on string options.
+	g_InteractionClass.RegisterFunction("autocomplete", [](Galactic3D::Interfaces::INativeState* pState, int32_t argc, void* pUser) {
+		SDK_TRY;
+
+		SDK::State State(pState);
+		auto pThis = State.CheckThis<CDiscordInteraction, g_InteractionClass>();
+		if (g_pBot == nullptr)
+			return pState->SetError("discord: not connected, call init() first");
+
+		dpp::interaction_response Response(dpp::ir_autocomplete_reply);
+
+		IArgumentPtr ChoicesArg = ResolveJsonArgument(State.GetArgument(0).m_pArgument, false);
+		if (!ChoicesArg.IsNull() && ChoicesArg->IsArray())
+		{
+			IArrayPtr pChoices;
+			GALACTIC_CALL(ChoicesArg->GetInterface(Galactic3D::Interfaces::ID_Array, (void**)&pChoices));
+
+			size_t Count = std::min<size_t>(pChoices->GetCount(), dpp::AUTOCOMPLETE_MAX_CHOICES);
+			for (size_t i = 0; i < Count; i++)
+			{
+				IArgumentPtr ChoiceArg;
+				GALACTIC_CALL(pChoices->GetAt(i, &ChoiceArg));
+				if (!ChoiceArg->IsDictionary())
+					continue;
+
+				IDictionaryPtr pChoice;
+				GALACTIC_CALL(ChoiceArg->GetInterface(Galactic3D::Interfaces::ID_Dictionary, (void**)&pChoice));
+
+				std::string Name, Value;
+				TryGetString(pChoice, "name", Name);
+				if (!TryGetString(pChoice, "value", Value))
+					Value = Name;
+
+				// Discord caps both at 100 characters and rejects the whole reply otherwise.
+				if (Name.empty() || Value.empty())
+					continue;
+				Name = dpp::utility::utf8substr(Name, 0, 100);
+				Value = dpp::utility::utf8substr(Value, 0, 100);
+
+				Response.add_autocomplete_choice(dpp::command_option_choice(Name, Value));
+			}
+		}
+
+		IFunctionPtr pCallback = OptionalCallback(State, pState, argc, 1);
+		const dpp::interaction& Interaction = pThis->m_Event.command;
+		if (pCallback.IsNull())
+			g_pBot->interaction_response_create(Interaction.id, Interaction.token, Response);
+		else
+			g_pBot->interaction_response_create(Interaction.id, Interaction.token, Response, MakeCompletion(pCallback));
+
+		return true;
+
+		SDK_ENDTRY;
+	});
+
 	g_InteractionClass.RegisterFunction("deferUpdate", [](Galactic3D::Interfaces::INativeState* pState, int32_t argc, void* pUser) {
 		SDK_TRY;
 
@@ -3044,4 +3379,19 @@ void ModuleRegister()
 void ModuleUnregister()
 {
 	g_pBot.reset();
+
+	// Everything below holds engine objects, which the engine frees right after this returns. This module
+	// is never really unloaded (libdpp keeps it resident), so leaving them to our static destructors at
+	// exit() writes into freed engine memory and corrupts the heap.
+	{
+		std::lock_guard<std::mutex> Lock(g_QueueMutex);
+		g_EventQueue.clear(); // queued callbacks capture script functions
+	}
+	g_TriggerEventFunction = (Galactic3D::Interfaces::IFunction*)nullptr;
+	g_NextCallback = IFunctionPtr();
+
+	SDK::Class* Classes[] = { &g_ConnectionClass, &g_UserClass, &g_GuildClass, &g_GuildMemberClass,
+		&g_ChannelClass, &g_RoleClass, &g_MessageClass, &g_InteractionClass };
+	for (SDK::Class* pClass : Classes)
+		pClass->m_pClass = (Galactic3D::Interfaces::IReflectedClass*)nullptr;
 }
